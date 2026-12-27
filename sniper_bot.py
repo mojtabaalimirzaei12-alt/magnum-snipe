@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Solana sniper bot (paper + live) - small-budget test version.
+Solana sniper bot v2 (paper + live) - small-budget test version.
 
-Flow: find new tokens (DexScreener) -> safety checks (mint authority, RugCheck,
-round-trip sell quote) -> buy via Jupiter -> manage (take profit, stop loss,
-trailing stop, max hold time).
+Flow: find tokens (GeckoTerminal trending/new + DexScreener) -> safety checks
+(mint authority, RugCheck, round-trip sell quote) -> buy via Jupiter -> manage
+(take profit, stop loss, trailing stop, max hold time).
+
+v2 changes: retries after network errors, better token discovery, looser filters.
 
 Usage:
     python sniper_bot.py            run the bot (mode from config.json)
@@ -28,6 +30,7 @@ WSOL = "So11111111111111111111111111111111111111112"
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 LAMPORTS = 1_000_000_000
 DEX = "https://api.dexscreener.com"
+GECKO = "https://api.geckoterminal.com/api/v2/networks/solana"
 BAD_EXT = {"transferFeeConfig", "permanentDelegate", "transferHook", "nonTransferable"}
 
 DEFAULTS = {
@@ -41,20 +44,20 @@ DEFAULTS = {
     "max_open": 3,
     "max_loss_usd": 2.0,
     "reserve_sol": 0.008,
-    "take_profit_pct": 80,
-    "stop_loss_pct": 25,
-    "trail_activate_pct": 30,
-    "trail_pct": 15,
+    "take_profit_pct": 60,
+    "stop_loss_pct": 20,
+    "trail_activate_pct": 25,
+    "trail_pct": 12,
     "max_hold_min": 90,
-    "min_liquidity_usd": 15000,
-    "min_mcap_usd": 30000,
-    "min_volume_1h_usd": 10000,
+    "min_liquidity_usd": 8000,
+    "min_mcap_usd": 15000,
+    "min_volume_1h_usd": 3000,
     "min_age_min": 10,
-    "max_age_hours": 48,
-    "min_txns_1h": 60,
-    "min_sells_1h": 15,
-    "max_h1_pump_pct": 400,
-    "min_h1_change_pct": -20,
+    "max_age_hours": 168,
+    "min_txns_1h": 30,
+    "min_sells_1h": 8,
+    "max_h1_pump_pct": 300,
+    "min_h1_change_pct": -15,
     "buy_slippage_bps": 1000,
     "sell_slippage_bps": 2000,
     "max_roundtrip_loss_pct": 12,
@@ -63,11 +66,13 @@ DEFAULTS = {
     "poll_sec": 20,
     "max_checks_per_cycle": 5,
     "max_quote_fail": 6,
+    "max_buy_retries": 3,
+    "use_gecko": True,
     "verbose": True,
 }
 
 S = requests.Session()
-S.headers.update({"User-Agent": "snipe-bot/1.0"})
+S.headers.update({"User-Agent": "snipe-bot/2.0", "Accept": "application/json"})
 
 
 # ---------------------------------------------------------------- utilities
@@ -92,10 +97,11 @@ def load_cfg():
 
 
 def load_state():
+    st = {"positions": {}, "seen": [], "realized_lamports": 0, "paper_cash": None, "trades": 0, "retries": {}}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"positions": {}, "seen": [], "realized_lamports": 0, "paper_cash": None, "trades": 0}
+            st.update(json.load(f))
+    return st
 
 
 def save_state(st):
@@ -247,7 +253,8 @@ def mint_check(cfg, mint):
 
 
 def rug_check(cfg, mint):
-    j = get_json("https://api.rugcheck.xyz/v1/tokens/%s/report/summary" % mint)
+    # slow server: wait up to 30s, try 3 times; a failure raises and the buy is retried later
+    j = get_json("https://api.rugcheck.xyz/v1/tokens/%s/report/summary" % mint, timeout=30, tries=3)
     danger = [str(r.get("name")) for r in (j.get("risks") or []) if str(r.get("level", "")).lower() == "danger"]
     if danger:
         return False, "rugcheck danger: " + ", ".join(danger[:3])
@@ -290,9 +297,21 @@ def pair_ok(cfg, p):
 
 
 # ---------------------------------------------------------------- discovery
-def discover():
+def discover(cfg):
     addrs = []
-    for path in ("/token-profiles/latest/v1", "/token-boosts/latest/v1"):
+    # 1) GeckoTerminal: pools that are trending right now and newest pools
+    if cfg.get("use_gecko", True):
+        for path, params in (("/trending_pools", {"duration": "1h"}), ("/new_pools", None)):
+            try:
+                data = get_json(GECKO + path, params)
+                for pool in data.get("data") or []:
+                    tid = (((pool.get("relationships") or {}).get("base_token") or {}).get("data") or {}).get("id", "")
+                    if tid.startswith("solana_"):
+                        addrs.append(tid[len("solana_"):])
+            except Exception as e:
+                log("gecko error: %s" % e)
+    # 2) DexScreener: newest profiles and boosted tokens
+    for path in ("/token-profiles/latest/v1", "/token-boosts/latest/v1", "/token-boosts/top/v1"):
         try:
             data = get_json(DEX + path)
             if isinstance(data, dict):
@@ -477,7 +496,7 @@ def scan_and_buy(cfg, st, wallet, sol_price):
     if killed(cfg, st, sol_price):
         log("loss limit reached (%.2f$), no new buys" % cfg["max_loss_usd"])
         return
-    addrs = [a for a in discover() if a not in st["seen"] and a not in st["positions"]]
+    addrs = [a for a in discover(cfg) if a not in st["seen"] and a not in st["positions"]]
     if not addrs:
         return
     pairs = best_pairs(addrs[:90])
@@ -501,7 +520,15 @@ def scan_and_buy(cfg, st, wallet, sol_price):
         try:
             try_buy(cfg, st, wallet, a, sym, sol_price)
         except Exception as e:
-            log("buy error %s: %s" % (sym, e))
+            # network/server error: give this token another chance later (max N times)
+            n = st["retries"].get(a, 0) + 1
+            st["retries"][a] = n
+            if n < cfg["max_buy_retries"]:
+                if a in st["seen"]:
+                    st["seen"].remove(a)
+                log("buy error %s (try %d/%d, will retry): %s" % (sym, n, cfg["max_buy_retries"], e))
+            else:
+                log("buy error %s (giving up after %d tries): %s" % (sym, n, e))
         time.sleep(1)
 
 
