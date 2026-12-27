@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Solana sniper bot v2 (paper + live) - small-budget test version.
+Solana sniper bot v2.1 (paper + live) - small-budget test version.
 
 Flow: find tokens (GeckoTerminal trending/new + DexScreener) -> safety checks
 (mint authority, RugCheck, round-trip sell quote) -> buy via Jupiter -> manage
 (take profit, stop loss, trailing stop, max hold time).
 
 v2 changes: retries after network errors, better token discovery, looser filters.
+v2.1 changes: internet errors no longer counted as "token is dead" (no false write-offs);
+pump.fun bonding-curve tokens are skipped (config: skip_pumpfun_curve).
 
 Usage:
     python sniper_bot.py            run the bot (mode from config.json)
@@ -266,7 +268,9 @@ def rug_check(cfg, mint):
 
 def pair_ok(cfg, p):
     """returns (ok, reason, retry_later)"""
-    liq = (p.get("liquidity") or {}).get("usd") or 0
+    if cfg.get("skip_pumpfun_curve", True) and p.get("dexId") == "pumpfun":
+        return False, "still on pump.fun bonding curve (risky)", False
+    liq =(p.get("liquidity") or {}).get("usd") or 0
     if liq < cfg["min_liquidity_usd"]:
         return False, "liquidity %.0f" % liq, False
     mc = p.get("marketCap") or p.get("fdv") or 0
@@ -454,8 +458,13 @@ def manage(cfg, st, wallet, sol_price, force=False):
         try:
             q = jup_quote(cfg, mint, WSOL, pos["tokens"], cfg["sell_slippage_bps"])
         except Exception as e:
+            msg = str(e).lower()
+            if "400 client error" not in msg and "no route" not in msg and "could not find any route" not in msg:
+                # internet or server problem, not a dead token: do not count it as a failure
+                log("%s: network problem while quoting, will retry: %s" % (pos["symbol"], str(e)[:120]))
+                continue
             pos["quote_fail"] = pos.get("quote_fail", 0) + 1
-            log("%s: cannot quote sell (%d): %s" % (pos["symbol"], pos["quote_fail"], e))
+            log("%s: cannot quote sell (%d): %s" % (pos["symbol"], pos["quote_fail"], str(e)[:120]))
             if pos["quote_fail"] >= cfg["max_quote_fail"]:
                 if cfg["mode"] == "paper":
                     st["realized_lamports"] -= pos["cost_lamports"]
