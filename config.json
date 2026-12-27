@@ -33,5 +33,6 @@
   "max_quote_fail": 6,
   "max_buy_retries": 3,
   "use_gecko": true,
+  "skip_pumpfun_curve": true,
   "verbose": true
 }
