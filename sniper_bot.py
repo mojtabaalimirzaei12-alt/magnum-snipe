@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Solana sniper bot v2.1 (paper + live) - small-budget test version.
+Solana sniper bot v2.2 (paper + live) - small-budget test version.
 
 Flow: find tokens (GeckoTerminal trending/new + DexScreener) -> safety checks
 (mint authority, RugCheck, round-trip sell quote) -> buy via Jupiter -> manage
@@ -9,6 +9,9 @@ Flow: find tokens (GeckoTerminal trending/new + DexScreener) -> safety checks
 v2 changes: retries after network errors, better token discovery, looser filters.
 v2.1 changes: internet errors no longer counted as "token is dead" (no false write-offs);
 pump.fun bonding-curve tokens are skipped (config: skip_pumpfun_curve).
+v2.2 changes: paper mode now charges real-world costs (token account rent 0.00204 SOL
+per new token + network fee on every swap), so paper profit is closer to live profit
+(config: paper_fees, paper_account_rent_lamports, paper_tx_fee_lamports).
 
 Usage:
     python sniper_bot.py            run the bot (mode from config.json)
@@ -69,6 +72,9 @@ DEFAULTS = {
     "max_checks_per_cycle": 5,
     "max_quote_fail": 6,
     "max_buy_retries": 3,
+    "paper_fees": True,
+    "paper_account_rent_lamports": 2039280,
+    "paper_tx_fee_lamports": 50000,
     "use_gecko": True,
     "verbose": True,
 }
@@ -382,11 +388,15 @@ def try_buy(cfg, st, wallet, mint, symbol, sol_price):
         log("skip %s: round-trip loss %.1f%% (tax/low liquidity?)" % (symbol, loss))
         return False
 
+    fees = 0
     if cfg["mode"] == "paper":
-        if st["paper_cash"] < spend:
+        # realistic paper trading: token account rent + network fee are paid on every new token
+        if cfg["paper_fees"]:
+            fees = cfg["paper_account_rent_lamports"] + cfg["paper_tx_fee_lamports"]
+        if st["paper_cash"] < spend + fees:
             log("skip %s: paper cash too low" % symbol)
             return False
-        st["paper_cash"] -= spend
+        st["paper_cash"] -= spend + fees
         tokens, sig = out, "paper"
     else:
         if sol_balance(cfg, wallet.pub) < spend + int(cfg["reserve_sol"] * LAMPORTS):
@@ -411,6 +421,7 @@ def try_buy(cfg, st, wallet, mint, symbol, sol_price):
         "peak_value": spend,
         "quote_fail": 0,
         "sell_fail": 0,
+        "fees_lamports": fees,
     }
     st["trades"] += 1
     log("BUY  %s  $%.2f  mode=%s  sig=%s  mint=%s" % (symbol, usd(spend, sol_price), cfg["mode"], sig, mint))
@@ -419,8 +430,11 @@ def try_buy(cfg, st, wallet, mint, symbol, sol_price):
 
 def do_sell(cfg, st, wallet, mint, pos, value, reason, sol_price):
     sym = pos["symbol"]
+    sell_fee = 0
     if cfg["mode"] == "paper":
-        st["paper_cash"] += value
+        if cfg["paper_fees"]:
+            sell_fee = cfg["paper_tx_fee_lamports"]
+        st["paper_cash"] += value - sell_fee
     else:
         actual = token_balance(cfg, wallet.pub, mint)
         if actual <= 0:
@@ -437,7 +451,7 @@ def do_sell(cfg, st, wallet, mint, pos, value, reason, sol_price):
             log("SELL FAILED %s (try %d): %s" % (sym, pos["sell_fail"], e))
             return False
         log("sell sig %s" % sig)
-    pnl = value - pos["cost_lamports"]
+    pnl = value - pos["cost_lamports"] - pos.get("fees_lamports", 0) - sell_fee
     st["realized_lamports"] += pnl
     del st["positions"][mint]
     log(
@@ -467,7 +481,7 @@ def manage(cfg, st, wallet, sol_price, force=False):
             log("%s: cannot quote sell (%d): %s" % (pos["symbol"], pos["quote_fail"], str(e)[:120]))
             if pos["quote_fail"] >= cfg["max_quote_fail"]:
                 if cfg["mode"] == "paper":
-                    st["realized_lamports"] -= pos["cost_lamports"]
+                    st["realized_lamports"] -= pos["cost_lamports"] + pos.get("fees_lamports", 0)
                     del st["positions"][mint]
                     log("WRITE-OFF %s (no sell route) loss=%.2f$" % (pos["symbol"], usd(pos["cost_lamports"], sol_price)))
                 else:
